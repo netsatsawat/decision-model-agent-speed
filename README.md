@@ -146,7 +146,9 @@ call instead of putting it in front of every step.
 - Here the tests ran in milliseconds. If your tests take minutes, an early test run like the
   one in finding 3 will cost you minutes too.
 - In this agent, the step after an edit is easy to guess. A decision model may help more on a
-  step that a rule cannot pick, and we did not test such a step.
+  step that a rule cannot pick, such as which agent should handle a user's request. We test
+  that step in
+  [decision-model-routing](https://github.com/netsatsawat/decision-model-routing).
 - We ran the local model only on a Mac, through PyTorch's `mps` device. The [strands-decider
   README](https://github.com/strands-labs/strands-decider) says MLX runs their older v1
   model, strands-decider-2B-qwen3.5-v1-2610, 1.4 to 1.6 times faster than `mps`. It names
