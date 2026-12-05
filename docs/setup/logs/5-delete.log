@@ -1,0 +1,4 @@
+$ .venv/bin/hf cache rm model/StrandsAgents/strands-decider-E2B-gemma4-v2-2611 --yes
+About to delete 1 repo(s) totalling 10.3G.
+  - model/StrandsAgents/strands-decider-E2B-gemma4-v2-2611 (entire repo)
+repos_deleted=1 revisions_deleted=1 freed=10.3G

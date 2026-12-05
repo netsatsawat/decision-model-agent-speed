@@ -1,0 +1,5 @@
+$ .venv/bin/hf download StrandsAgents/strands-decider-E2B-gemma4-v2-2611
+Hint: The `hf-cli` skill is not installed. Run `hf skills add -g` to teach your AI agents how to use the `hf` CLI.
+Warning: You are sending unauthenticated requests to the HF Hub. Please set a HF_TOKEN to enable higher rate limits and faster downloads.
+path=~/.cache/huggingface/hub/models--StrandsAgents--strands-decider-E2B-gemma4-v2-2611/snapshots/eca68159a790d1e7ff93559d166dc3fbe24d5975
+.venv/bin/hf download StrandsAgents/strands-decider-E2B-gemma4-v2-2611 2>&1  43.93s user 54.74s system 20% cpu 7:58.84 total

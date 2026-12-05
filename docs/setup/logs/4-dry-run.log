@@ -1,0 +1,11 @@
+$ python3 agent.py --arms as_is rule api_replace api_front --runs 1 --max-cost 0.2 --out out/dryrun-api.jsonl
+run  1 billing  as_is         answered   ok=True  calls=5 dec=0 ht=0  11.75 s  $0.0098  (total $0.010)
+run  1 billing  rule          answered   ok=True  calls=4 dec=0 ht=2   8.22 s  $0.0045  (total $0.014)
+run  1 billing  api_replace   answered   ok=True  calls=3 dec=1 ht=1   9.58 s  $0.0067  (total $0.021)
+run  1 billing  api_front     answered   ok=True  calls=4 dec=4 ht=3  11.88 s  $0.0064  (total $0.027)
+run  1 checkout as_is         answered   ok=True  calls=5 dec=0 ht=0  18.81 s  $0.0064  (total $0.034)
+run  1 checkout rule          answered   ok=True  calls=4 dec=0 ht=2   8.13 s  $0.0051  (total $0.039)
+run  1 checkout api_replace   answered   ok=True  calls=3 dec=1 ht=1  10.36 s  $0.0067  (total $0.046)
+run  1 checkout api_front     answered   ok=True  calls=4 dec=4 ht=3  11.52 s  $0.0087  (total $0.054)
+Wrote out/dryrun-api.jsonl. Spent about $0.054.
+To see the numbers for these runs alone: python3 analyze.py out/dryrun-api.jsonl
