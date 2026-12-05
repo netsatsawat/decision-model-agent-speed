@@ -23,8 +23,8 @@ When the harness runs the tests, the model sees a run_tests call and its result,
 as if it had asked. It never sees two harness steps in a row.
 
     export OPENAI_API_KEY=...
-    python3 agent.py --runs 20 --max-cost 3                        # the API arms
-    .venv/bin/python agent.py --arms local_replace local_front ...  # the local arms
+    python3 agent.py --arms as_is rule api_replace api_front --runs 20 --max-cost 3
+    .venv/bin/python agent.py --runs 20 --max-cost 3      # all 6, with the local model
 
 The API arms need Python 3.9 or later and nothing outside the standard library. The local
 arms need the packages in requirements-local.txt and a download of about 10 GB.
@@ -62,16 +62,19 @@ CACHE_KEY = "decision-model-agent-speed"
 BILLING_429 = (
     "insufficient_quota", "credit_balance_exhausted",
     "organization_spend_limit_exceeded", "project_spend_limit_exceeded",
-    "organization_usage_limit_exceeded",
+    "api_key_spend_limit_exceeded", "organization_usage_limit_exceeded",
 )
 # A run that needs more model calls than this stops and counts as failed.
 MAX_CALLS = 10
 TEST_TIMEOUT_S = 60
 ARMS = ("as_is", "rule", "api_replace", "api_front", "local_replace", "local_front")
 # The harness acts on the decision model's own answer: its top choice, at any probability.
-# We first planned to act only at 0.5 or more. Before the full run, on a real state after
-# an edit, the local model put run_tests on top at 0.496, so that floor would have turned
-# the local arms off. We dropped it then and changed nothing after the full run began.
+# We first planned to act only at 0.5 or more. Before the full run, on a test state with
+# one made-up edit, the local model put run_tests on top at 0.496 on all 6 tries. We
+# expected the floor to turn the local arms off, so we dropped it. We changed nothing after
+# the full run began. In the full run, 120 of the local model's 122 answers after an edit
+# gave run_tests 0.5 or more. Before any edit, the floor would have stopped 19 of
+# local_front's 40 early test runs.
 
 # gpt-6.2-sol's prices in US dollars per million tokens, from OpenAI's pricing page on
 # 2026-12-05. For uncached input we use the 30-minute cache-write price of $2.50, which is
@@ -320,8 +323,12 @@ def run_agent(
                 sent = time.perf_counter() - t_run
                 try:
                     d = decider.decide(items)
-                except (deciders.DecisionError, OSError, http.client.HTTPException) as e:
-                    d = {"error": str(e)[:300]}
+                except (
+                    deciders.DecisionError, OSError, http.client.HTTPException,
+                    ValueError, KeyError,
+                ) as e:
+                    # The model picks this step instead. The error stays in the log.
+                    d = {"error": str(e)[:300], "http_status": getattr(e, "status", None)}
                 d.update({"step": step, "sent_s": round(sent, 4), "untested": untested})
                 act = d.get("choice") == "run_tests"
                 d["acted"] = act
@@ -471,7 +478,15 @@ def main(argv=None) -> int:
         found["api"] = deciders.OpenAIDecider(api_key)
     if any(a.startswith("local_") for a in args.arms):
         print(f"Loading {deciders.LOCAL_CHECKPOINT} on {args.device} ...", flush=True)
-        local = deciders.StrandsDecider(device=args.device)
+        try:
+            local = deciders.StrandsDecider(device=args.device)
+        except ImportError as e:
+            print(
+                f"The local arms need the packages in requirements-local.txt ({e}). "
+                "See the README, or run the API arms alone with "
+                "--arms as_is rule api_replace api_front.", file=sys.stderr
+            )
+            return 2
         # The first calls build kernels and fill caches. Do them before the clock matters.
         warm = [{"role": "user", "content": "Fix the failing test in prices.py."}]
         for _ in range(3):
@@ -512,6 +527,19 @@ def main(argv=None) -> int:
             f"ht={run['harness_tests']} {run['total_s']:6.2f} s  ${run['cost_usd']:.4f}"
             f"  (total ${spent:.3f})", flush=True
         )
+        failed = [d for d in run["decisions"] if "error" in d]
+        if failed:
+            print(
+                f"  {len(failed)} of {len(run['decisions'])} decision model calls failed. "
+                "The model picked those steps. " + failed[-1]["error"][:200],
+                file=sys.stderr
+            )
+            if any(d.get("http_status") in (400, 401, 403, 404) for d in failed):
+                print(
+                    "This error would repeat on every run. The script stops here. "
+                    f"Wrote {out}.", file=sys.stderr
+                )
+                return 1
         if run["stop"] == "api_error":
             last = run["calls"][-1]
             reason = last.get("error", f"The response ended as {last.get('status')}.")

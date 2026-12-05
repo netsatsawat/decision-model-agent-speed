@@ -17,6 +17,9 @@ What it reports, for each task and each arm (see agent.py for the arms):
                  median of those paired differences, its bootstrap interval, and a
                  two-sided Wilcoxon signed-rank test (exact, with ties).
   decider wait   Median seconds per decision model call.
+  time per run   Mean seconds per run spent in model calls, and waiting for the
+                 decision model.
+  uncached input Mean input tokens per run that the prompt cache did not cover.
   early fires    Times the harness ran the tests on a decision model's word while no
                  code had changed since the last test run.
 
@@ -31,6 +34,7 @@ import math
 import random
 import statistics
 import sys
+from collections import Counter
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
@@ -101,7 +105,8 @@ def wilcoxon(diffs: list) -> dict:
     total = 2 ** n
     lower = sum(c for s, c in counts.items() if s <= w2) / total
     upper = sum(c for s, c in counts.items() if s >= w2) / total
-    return {"n": n, "w_plus": w2 / 2, "p": round(min(1.0, 2 * min(lower, upper)), 4)}
+    p = min(1.0, 2 * min(lower, upper))
+    return {"n": n, "w_plus": w2 / 2, "p": float(f"{p:.3g}")}
 
 
 # ---------------------------------------------------------------- loading
@@ -142,6 +147,31 @@ def pick_calls(runs: list) -> list:
     ]
 
 
+# Bands of decision model input tokens. The two decision models count tokens with their own
+# tokenizers, so the same state has a different count on each.
+TOKEN_BANDS = ((0, 2000), (2000, 2500), (2500, 3000), (3000, None))
+
+
+def wait_by_size(runs: list, kind: str, rng: random.Random) -> list:
+    """Median seconds per decision model call, by how many input tokens it read."""
+    ds = [d for r in runs if r["arm"].startswith(kind + "_") for d in r["decisions"]
+          if d.get("input_tokens") is not None]
+    out = []
+    for lo, hi in TOKEN_BANDS:
+        waits = [d["latency_s"] for d in ds
+                 if d["input_tokens"] >= lo and (hi is None or d["input_tokens"] < hi)]
+        if waits:
+            out.append({"from_tokens": lo, "to_tokens": hi, **median_ci(waits, rng)})
+    return out
+
+
+def uncached_input(call: dict) -> int:
+    """Input tokens of one model call that the prompt cache did not cover."""
+    usage = call.get("usage") or {}
+    cached = (usage.get("input_tokens_details") or {}).get("cached_tokens", 0)
+    return usage.get("input_tokens", 0) - cached
+
+
 def arm_summary(rs: list, base: dict, rng: random.Random) -> dict:
     decisions = [d for r in rs for d in r["decisions"]]
     waits = [d["latency_s"] for d in decisions if "latency_s" in d]
@@ -154,6 +184,19 @@ def arm_summary(rs: list, base: dict, rng: random.Random) -> dict:
         "pass": wilson(sum(1 for r in rs if r["success"]), len(rs)),
         "task_s": median_ci([r["total_s"] for r in rs], rng),
         "model_calls": statistics.median([r["model_calls"] for r in rs]),
+        "model_calls_mean": round(statistics.mean([r["model_calls"] for r in rs]), 2),
+        "model_s_per_run": round(statistics.mean(
+            [sum(c.get("latency_s", 0.0) for c in r["calls"]) for r in rs]
+        ), 2),
+        "decider_wait_s_per_run": round(statistics.mean(
+            [sum(d.get("latency_s", 0.0) for d in r["decisions"]) for r in rs]
+        ), 2),
+        "model_input_tokens_per_run": round(statistics.mean(
+            [sum((c.get("usage") or {}).get("input_tokens", 0) for c in r["calls"]) for r in rs]
+        )),
+        "model_uncached_input_tokens_per_run": round(statistics.mean(
+            [sum(uncached_input(c) for c in r["calls"]) for r in rs]
+        )),
         "cost_per_run_usd": round(statistics.mean([r["cost_usd"] for r in rs]), 5),
         "decider_cost_per_run_usd": round(
             statistics.mean([r.get("decider_cost_usd", 0.0) for r in rs]), 6
@@ -165,6 +208,11 @@ def arm_summary(rs: list, base: dict, rng: random.Random) -> dict:
             statistics.mean([r["harness_tests"] for r in rs]), 2
         ),
         "early_fires": sum(1 for d in decisions if d.get("acted") and not d["untested"]),
+        "early_fire_steps": sorted({d["step"] for d in decisions
+                                    if d.get("acted") and not d["untested"]}),
+        "choices_after_an_edit": dict(sorted(Counter(
+            d.get("choice", "error") for d in decisions if d["untested"]
+        ).items())),
         "vs_as_is": {
             "pairs": len(paired),
             "diff_s": median_ci(paired, rng),
@@ -185,6 +233,10 @@ def summarize(raw_files: list) -> tuple[dict, str]:
         "runs": len(runs),
         "cost_usd": round(sum(r["cost_usd"] for r in runs), 4),
         "replaced_call_s": median_ci(pick_calls(runs), rng),
+        "decider_wait_by_tokens": {
+            kind: wait_by_size(runs, kind, rng) for kind in ("api", "local")
+            if any(r["arm"].startswith(kind + "_") for r in runs)
+        },
         "by_task": {},
         "both_tasks": {},
     }
@@ -215,18 +267,20 @@ def render_md(s: dict) -> str:
     def table(block: dict) -> list:
         rows = [
             "| arm | passed (95% CI) | task s, median (95% CI) | vs as_is, s (95% CI) "
-            "| Wilcoxon p | model calls | decider calls | decider wait s | early fires "
+            "| Wilcoxon p | model calls, mean | decider calls, mean | decider wait s "
+            "| early fires "
             "| cost/run $ |",
             "|---|---|---|---|---|---|---|---|---|---|",
         ]
         for arm, a in block.items():
             vs = a["vs_as_is"]
             diff = ci(vs["diff_s"]) if vs else "baseline"
-            p = vs["wilcoxon"]["p"] if vs and vs["wilcoxon"]["p"] is not None else "n/a"
+            p = vs["wilcoxon"]["p"] if vs else None
+            p = "n/a" if p is None else "<0.0001" if p < 0.0001 else f"{p:.4f}"
             wait = ci(a["decider_wait_s"], 3) if a["decider_calls_per_run"] else "n/a"
             rows.append(
                 f"| {arm} | {rate(a['pass'])} | {ci(a['task_s'])} | {diff} | {p} "
-                f"| {a['model_calls']:g} | {a['decider_calls_per_run']:g} | {wait} "
+                f"| {a['model_calls_mean']:g} | {a['decider_calls_per_run']:g} | {wait} "
                 f"| {a['early_fires']} | {a['cost_per_run_usd']:.4f} |"
             )
         return rows
@@ -247,6 +301,44 @@ def render_md(s: dict) -> str:
         "## Both tasks",
         "",
         *table(s["both_tasks"]),
+        "",
+        "## What the decision models chose after an edit",
+        "",
+        "Every answer a decision model gave while code had changed and the tests had not "
+        "run since, by arm.",
+        "",
+        *[f"- {arm}: {a['choices_after_an_edit']}" for arm, a in s["both_tasks"].items()
+          if a["choices_after_an_edit"]],
+        "",
+        "Early fires (tests run on a decision model's word with no code changed since the "
+        "last test run) came at step "
+        + ", ".join(sorted({str(x) for a in s["both_tasks"].values()
+                            for x in a["early_fire_steps"]}) or ["none"]) + ".",
+        "",
+        "## Decision model wait by state size",
+        "",
+        "| decision model | input tokens | calls | seconds, median (95% CI) |",
+        "|---|---|---|---|",
+        *[f"| {kind} | {b['from_tokens']:,} to {b['to_tokens'] - 1:,} | {b['n']} | {ci(b, 3)} |"
+          if b["to_tokens"] else
+          f"| {kind} | {b['from_tokens']:,} or more | {b['n']} | {ci(b, 3)} |"
+          for kind, bands in s["decider_wait_by_tokens"].items() for b in bands],
+        "",
+        "## Where the time went, per run",
+        "",
+        "Means over all runs of each arm. Model seconds add up every model call, from "
+        "sending it to the end of its answer. Decider seconds add up every decision model "
+        "call the same way. Uncached input tokens are the model's input tokens that the "
+        "prompt cache did not cover.",
+        "",
+        "| arm | model calls | model s | decider s | model input tokens "
+        "| uncached input tokens | harness test runs | decider errors |",
+        "|---|---|---|---|---|---|---|---|",
+        *[f"| {arm} | {a['model_calls_mean']:g} | {a['model_s_per_run']:.2f} "
+          f"| {a['decider_wait_s_per_run']:.2f} | {a['model_input_tokens_per_run']:,} "
+          f"| {a['model_uncached_input_tokens_per_run']:,} "
+          f"| {a['harness_tests_per_run']:g} | {a['decider_errors']} |"
+          for arm, a in s["both_tasks"].items()],
     ]
     for task, block in s["by_task"].items():
         lines += ["", f"## {task}", "", *table(block)]
