@@ -1,5 +1,8 @@
 """Checks for agent.py. None of them call an API or load a model. They run anywhere, CI
 included. A scripted stand-in plays the model, and another plays the decision model."""
+import io
+import json
+import shutil
 import sys
 import tempfile
 import unittest
@@ -145,6 +148,7 @@ class PlanTests(unittest.TestCase):
 class ToolTests(unittest.TestCase):
     def setUp(self):
         self.dir = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.dir, True)
         (self.dir / "a.py").write_text("x = 1\nx = 1\ny = 2\n")
 
     def test_edit_needs_old_text_exactly_once(self):
@@ -163,6 +167,122 @@ class ToolTests(unittest.TestCase):
         self.assertTrue(
             agent.run_tool(self.dir, "read_file", "{", sandbox=False).startswith("Tool error")
         )
+
+
+class FakeResponse:
+    def __init__(self, status, lines=(), body=b""):
+        self.status, self.body = status, body
+        self.lines = [ln.encode() for ln in lines]
+
+    def read(self):
+        return self.body
+
+    def readline(self):
+        return self.lines.pop(0) if self.lines else b""
+
+    def getheader(self, name):
+        return {"x-request-id": "req_1", "openai-processing-ms": "812"}.get(name)
+
+
+class FakeConnection:
+    def __init__(self, response):
+        self.response = response
+
+    def request(self, method, path, body=None, headers=None):
+        self.sent = json.loads(body)
+
+    def getresponse(self):
+        return self.response
+
+
+def sse(*events):
+    """Server-sent events as the Responses API streams them: a data line, then a blank."""
+    return [line for e in events for line in (f"data: {json.dumps(e)}\n", "\n")]
+
+
+FINAL = {"type": "response.completed", "response": {
+    "status": "completed", "usage": USAGE, "output": TESTS}}
+
+
+class StreamCallTests(unittest.TestCase):
+    def test_reads_the_first_output_and_the_final_response(self):
+        added = {"type": "response.output_item.added", "item": {"type": "function_call"}}
+        conn = FakeConnection(FakeResponse(200, sse(added, FINAL)))
+        call = agent.stream_call(conn, {"model": "m"}, "key")
+        self.assertEqual(call["status"], "completed")
+        self.assertEqual(call["output"], TESTS)
+        self.assertEqual(call["usage"], USAGE)
+        self.assertEqual(call["request_id"], "req_1")
+        self.assertIsNotNone(call["first_output_s"])
+        self.assertGreaterEqual(call["latency_s"], call["first_output_s"])
+
+    def test_a_stream_with_no_final_response_is_an_error(self):
+        added = {"type": "response.output_item.added", "item": {"type": "message"}}
+        conn = FakeConnection(FakeResponse(200, sse(added)))
+        with self.assertRaisesRegex(RuntimeError, "without a final response"):
+            agent.stream_call(conn, {"model": "m"}, "key")
+
+    def test_an_http_error_keeps_its_status(self):
+        conn = FakeConnection(FakeResponse(401, body=b'{"error": "bad key"}'))
+        with self.assertRaises(agent.APIError) as caught:
+            agent.stream_call(conn, {"model": "m"}, "key")
+        self.assertEqual(caught.exception.status, 401)
+
+
+class MainTests(unittest.TestCase):
+    """main() stops at once on an error that would repeat on every run."""
+
+    def setUp(self):
+        self.dir = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.dir, True)
+        self.out = self.dir / "runs.jsonl"
+
+    def main(self, arms, model, decider=None):
+        patches = [
+            mock.patch.dict(agent.os.environ, {"OPENAI_API_KEY": "key"}),
+            mock.patch.object(agent, "stream_call", model),
+            mock.patch.object(agent, "run_tool", fake_tool),
+            mock.patch.object(agent, "run_tests", return_value=(True, "OK")),
+            mock.patch.object(agent.deciders, "OpenAIDecider", return_value=decider),
+            mock.patch("sys.stdout", io.StringIO()),
+            mock.patch("sys.stderr", io.StringIO()),
+        ]
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
+        return agent.main([
+            "--tasks", "checkout", "--arms", *arms, "--runs", "3", "--no-sandbox",
+            "--out", str(self.out),
+        ])
+
+    def test_a_401_from_the_model_stops_after_the_first_run(self):
+        def refused(conn, payload, api_key):
+            raise agent.APIError(401, "bad key")
+
+        self.assertEqual(self.main(["as_is"], refused), 1)
+        self.assertEqual(len(self.out.read_text().splitlines()), 1)
+
+    def test_a_401_from_the_decision_model_stops_after_the_first_run(self):
+        class Refused:
+            name = "api"
+
+            def decide(self, items):
+                raise agent.deciders.DecisionError("HTTP 401: bad key", 401)
+
+            def close(self):
+                pass
+
+        model = ScriptedModel(READS, EDIT, TESTS, REPLY)
+        self.assertEqual(self.main(["api_replace"], model, Refused()), 1)
+        run = json.loads(self.out.read_text())
+        self.assertEqual(run["decisions"][0]["http_status"], 401)
+        self.assertTrue(run["success"])   # the model picked the step instead
+
+    def test_the_local_arms_stop_early_without_their_packages(self):
+        missing = ImportError("No module named 'strands_decider'")
+        with mock.patch.object(agent.deciders, "StrandsDecider", side_effect=missing):
+            self.assertEqual(self.main(["local_replace"], ScriptedModel()), 2)
+        self.assertFalse(self.out.exists())
 
 
 if __name__ == "__main__":
